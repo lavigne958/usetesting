@@ -206,6 +206,41 @@ func TestExample(t *testing.T) {
 }
 ```
 
+### `t.Context` inside `Cleanup` (Go >= 1.24)
+
+The context returned by `t.Context()` is canceled just before the functions registered with `Cleanup` run,
+so it must not be used inside them.
+
+```go
+func TestExample(t *testing.T) {
+    t.Cleanup(func() {
+        ctx := t.Context()
+        // ...
+    })
+}
+```
+
+It can be replaced by:
+
+```go
+func TestExample(t *testing.T) {
+    t.Cleanup(func() {
+        ctx := context.Background()
+        // ...
+    })
+}
+```
+
+This applies to `testing.T`, `testing.B`, and `testing.TB`, and to the functions passed to `Cleanup`:
+function literals, named functions, method values, and local variables assigned a function literal.
+The suggested fix adds the `context` import when it is missing.
+
+Inside these functions, `context.Background()` and `context.TODO()` are not reported.
+Nested function literals (ex: goroutines) are part of the `Cleanup` function,
+except the ones with a `testing.T`/`testing.B`/`testing.TB` parameter (ex: subtests), which are checked as regular test functions.
+
+This check is always enabled.
+
 ## References
 
 - https://tip.golang.org/doc/go1.15#testingpkgtesting (`TempDir`)

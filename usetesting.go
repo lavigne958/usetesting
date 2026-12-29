@@ -99,6 +99,8 @@ func (a *analyzer) run(pass *analysis.Pass) (any, error) {
 		return nil, nil
 	}
 
+	cleanups := findCleanupFuncs(pass, insp)
+
 	nodeFilter := []ast.Node{
 		(*ast.FuncDecl)(nil),
 		(*ast.FuncLit)(nil),
@@ -111,14 +113,24 @@ func (a *analyzer) run(pass *analysis.Pass) (any, error) {
 
 		switch fn := node.(type) {
 		case *ast.FuncDecl:
-			a.checkFunc(pass, fn.Type, fn.Body, fn.Name.Name, geGo124)
-
-		case *ast.FuncLit:
-			if hasParentFunc(stack) {
+			if cleanups.decls[fn] {
+				a.inspectBody(pass, fn.Body, nil, geGo124, cleanups, true)
 				return true
 			}
 
-			a.checkFunc(pass, fn.Type, fn.Body, "anonymous function", geGo124)
+			a.checkFunc(pass, fn.Type, fn.Body, fn.Name.Name, geGo124, cleanups)
+
+		case *ast.FuncLit:
+			if hasParentFunc(stack, cleanups) {
+				return true
+			}
+
+			if cleanups.lits[fn] {
+				a.inspectBody(pass, fn.Body, nil, geGo124, cleanups, true)
+				return true
+			}
+
+			a.checkFunc(pass, fn.Type, fn.Body, "anonymous function", geGo124, cleanups)
 		}
 
 		return true
@@ -127,7 +139,7 @@ func (a *analyzer) run(pass *analysis.Pass) (any, error) {
 	return nil, nil
 }
 
-func (a *analyzer) checkFunc(pass *analysis.Pass, ft *ast.FuncType, block *ast.BlockStmt, fnName string, geGo124 bool) {
+func (a *analyzer) checkFunc(pass *analysis.Pass, ft *ast.FuncType, block *ast.BlockStmt, fnName string, geGo124 bool, cleanups *cleanupFuncs) {
 	if len(ft.Params.List) < 1 {
 		return
 	}
@@ -141,16 +153,41 @@ func (a *analyzer) checkFunc(pass *analysis.Pass, ft *ast.FuncType, block *ast.B
 		return
 	}
 
-	ast.Inspect(block, func(n ast.Node) bool {
+	a.inspectBody(pass, block, fnInfo, geGo124, cleanups, false)
+}
+
+// inspectBody reports the calls inside the body.
+// Inside a Cleanup function (inCleanup), the test context is already canceled:
+// t.Context() is reported and context.Background()/context.TODO() are allowed.
+// Nested function literals inside a Cleanup function are part of it,
+// except the ones with a testing.T/B/TB parameter (ex: subtests) which are checked as new test functions.
+// fnInfo is nil when the Cleanup function is not inside a test function: only t.Context() is reported.
+func (a *analyzer) inspectBody(pass *analysis.Pass, body ast.Node, fnInfo *FuncInfo, geGo124 bool, cleanups *cleanupFuncs, inCleanup bool) {
+	ast.Inspect(body, func(n ast.Node) bool {
 		switch v := n.(type) {
+		case *ast.FuncLit:
+			if !inCleanup && cleanups.lits[v] {
+				a.inspectBody(pass, v.Body, fnInfo, geGo124, cleanups, true)
+				return false
+			}
+
+			if inCleanup && isTestFunc(v.Type, "anonymous function") {
+				a.checkFunc(pass, v.Type, v.Body, "anonymous function", geGo124, cleanups)
+				return false
+			}
+
 		case *ast.SelectorExpr:
-			return !a.reportSelector(pass, v, fnInfo, geGo124)
+			return fnInfo == nil || !a.reportSelector(pass, v, fnInfo, geGo124, inCleanup)
 
 		case *ast.Ident:
-			return !a.reportIdent(pass, v, fnInfo, geGo124)
+			return fnInfo == nil || !a.reportIdent(pass, v, fnInfo, geGo124, inCleanup)
 
 		case *ast.CallExpr:
-			return !a.reportCallExpr(pass, v, fnInfo)
+			if inCleanup && reportCleanupContext(pass, v) {
+				return false
+			}
+
+			return fnInfo == nil || !a.reportCallExpr(pass, v, fnInfo)
 		}
 
 		return true
@@ -196,7 +233,9 @@ func (a *analyzer) isGoSupported(pass *analysis.Pass) bool {
 	return v >= 124
 }
 
-func hasParentFunc(stack []ast.Node) bool {
+// hasParentFunc returns true if the node is already inspected through a parent function:
+// a test function or a Cleanup function.
+func hasParentFunc(stack []ast.Node, cleanups *cleanupFuncs) bool {
 	// -2 because the last parent is the node.
 	const skipSelf = 2
 
@@ -206,26 +245,22 @@ func hasParentFunc(stack []ast.Node) bool {
 
 		switch fn := s.(type) {
 		case *ast.FuncDecl:
-			if len(fn.Type.Params.List) < 1 {
-				continue
-			}
-
-			if checkTestFunctionSignature(fn.Type.Params.List[0], fn.Name.Name) != nil {
+			if cleanups.decls[fn] || isTestFunc(fn.Type, fn.Name.Name) {
 				return true
 			}
 
 		case *ast.FuncLit:
-			if len(fn.Type.Params.List) < 1 {
-				continue
-			}
-
-			if checkTestFunctionSignature(fn.Type.Params.List[0], "anonymous function") != nil {
+			if cleanups.lits[fn] || isTestFunc(fn.Type, "anonymous function") {
 				return true
 			}
 		}
 	}
 
 	return false
+}
+
+func isTestFunc(ft *ast.FuncType, fnName string) bool {
+	return len(ft.Params.List) > 0 && checkTestFunctionSignature(ft.Params.List[0], fnName) != nil
 }
 
 func checkTestFunctionSignature(arg *ast.Field, fnName string) *FuncInfo {
